@@ -1,4 +1,4 @@
-from windows_ui import Glass,Tray,preferences,restore_existing,backdrop_gray
+from windows_ui import focus_app,Glass,Tray,preferences,restore_existing,backdrop_gray
 import ctypes, json, queue, threading, time, math
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -82,6 +82,7 @@ updates=queue.Queue()
 rows={}
 marquees={}
 dot_targets={}
+percent_targets={}
 failed_open={}
 summary_top=0
 flashes=0
@@ -324,6 +325,7 @@ def draw(event=None):
     rows.clear()
     marquees.clear()
     dot_targets.clear()
+    percent_targets.clear()
     alert_items.clear()
     def text(x,y,s,size=12,color=fg,bold=False,right=False,**kw):
         return canvas.create_text(px(x),px(y),text=s,anchor='e' if right else 'w',
@@ -350,6 +352,8 @@ def draw(event=None):
             label_id=text(l,y,label,11 if narrow else 12)
             ink=fg
             pct=text(r,y,'—' if val is None else f'{100-val:.0f}%',12 if narrow else 13,ink,True,True)
+            if val is not None:
+                percent_targets[n,key]=canvas.bbox(pct)
             for size in (11,10,9):
                 if canvas.bbox(label_id)[2]+px(2)<=canvas.bbox(pct)[0]:break
                 canvas.itemconfigure(label_id,font=font(size))
@@ -515,6 +519,11 @@ def edge(e):
     return y+x
 
 drag=None
+def percent_at(e):
+    pad=px(2)
+    for (name,_),(l,t,r,b) in percent_targets.items():
+        if l-pad<=e.x<r+pad and t-pad<=e.y<b+pad:return name
+
 def begin(e):
     global drag
     drag=None
@@ -526,11 +535,16 @@ def begin(e):
         if x1<=e.x<x2 and y1<=e.y<y2:
             open_session(name,sid)
             return
+    target=percent_at(e)
+    if target and not edge(e):
+        try:focus_app(target)
+        except OSError:app.bell()
+        return
     drag=(edge(e),e.x_root,e.y_root,app.winfo_rootx(),app.winfo_rooty(),app.winfo_width(),app.winfo_height())
 def motion(e):
     if not drag:
         side=edge(e)
-        hover=any(l<=e.x<r and t<=e.y<b for l,t,r,b,_ in dot_targets.values())
+        hover=percent_at(e) or any(l<=e.x<r and t<=e.y<b for l,t,r,b,_ in dot_targets.values())
         app.configure(cursor={'n':'size_ns','s':'size_ns','e':'size_we','w':'size_we',
             'nw':'size_nw_se','se':'size_nw_se','ne':'size_ne_sw','sw':'size_ne_sw'}.get(side,'hand2' if hover else 'arrow'))
         return

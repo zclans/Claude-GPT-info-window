@@ -199,3 +199,39 @@ class Tray:
         if self.data.icon:
             u.DestroyIcon(w.HICON(self.data.icon))
             self.data.icon=None
+
+# Package application IDs, not session URLs or command-line executables.
+APP_IDS={'Claude':'Claude_pzs8sxrjxfjjc!Claude','Codex':'OpenAI.Codex_2p2nqsd0c76g0!App'}
+
+def app_window(name):
+    k=c.windll.kernel32
+    k.OpenProcess.restype=w.HANDLE
+    found=[]
+    @c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+    def visit(handle,_):
+        hwnd=w.HWND(handle)
+        if not u.IsWindowVisible(hwnd) or u.GetWindowLongW(hwnd,-20)&0x80:return True
+        if u.GetWindow(hwnd,4):return True  # skip owned popup windows
+        pid=w.DWORD()
+        u.GetWindowThreadProcessId(hwnd,c.byref(pid))
+        process=w.HANDLE(k.OpenProcess(0x1000,False,pid))
+        if not process:return True
+        try:
+            buf=c.create_unicode_buffer(256)
+            length=w.UINT(len(buf))
+            if k.GetApplicationUserModelId(process,c.byref(length),buf)==0 and buf.value.casefold()==APP_IDS[name].casefold():
+                found.append(hwnd)
+                return False
+        finally:k.CloseHandle(process)
+        return True
+    u.EnumWindows(visit,0)
+    return found[0] if found else None
+
+def focus_app(name):
+    import os
+    hwnd=app_window(name)
+    if hwnd:
+        if u.IsIconic(hwnd):u.ShowWindow(hwnd,9)
+        u.SetForegroundWindow(hwnd)
+    else:
+        os.startfile('shell:AppsFolder\\'+APP_IDS[name])
