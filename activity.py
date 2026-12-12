@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from threading import local
 from functools import lru_cache
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from datetime import datetime
 
 HOME=Path.home()
@@ -252,8 +252,10 @@ def sessions(folder):
                 yield session_fields(entry.path,stat.st_mtime_ns,stat.st_size,stat.st_ctime_ns)
             except FileNotFoundError:continue
 
-def claude():
+def claude(foreground=False):
     states={};latest=(0,'')
+    selected=None
+    newest_focus=0
     live={}
     for s in sessions(CLAUDE/'sessions'):
         if s.get('entrypoint')=='claude-desktop':live[s.get('sessionId')]=s
@@ -265,6 +267,12 @@ def claude():
         status=session.get('status','')
         stamp=(j.get('lastTurnEdgeAt') or 0)/1000
         focused=(j.get('lastFocusedAt') or 0)/1000
+        # lastFocusedAt records selection, not ongoing visibility. Include busy
+        # sessions in the ranking so an older background completion cannot win.
+        if focused>newest_focus:
+            newest_focus,selected=focused,sid
+        elif focused==newest_focus:
+            selected=None
         uid=j.get('lastAssistantUuid')
         s=j.get('postTurnSummary') or {}
         current=uid and uid in (s.get('summarizes_uuid'),j.get('postTurnSummaryFor'))
@@ -283,6 +291,8 @@ def claude():
             if not waiting and session and claude_children(session,stamp):continue
             states[sid]=Event(uid,'wait' if waiting else 'done',stamp,preview,viewed=stamp<=focused)
         if preview and stamp>latest[0]:latest=(stamp,preview,sid)
+    if foreground and selected in states and states[selected].kind=='done':
+        states[selected]=replace(states[selected],viewed=True)
     return states,latest
 
 class Monitor:

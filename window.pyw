@@ -1,4 +1,4 @@
-from windows_ui import focus_app,Glass,Tray,preferences,restore_existing,backdrop_gray
+from windows_ui import focus_app,foreground_app,Glass,Tray,preferences,restore_existing,backdrop_gray
 import ctypes, json, queue, threading, time, math
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -123,7 +123,9 @@ def restore():
 def observe():
     while True:
         for name,reader in [('Claude',claude),('Codex',codex)]:
-            try:updates.put((name,reader()))
+            try:
+                result=claude(foreground=foreground_app('Claude')) if name=='Claude' else reader()
+                updates.put((name,result))
             except Exception:updates.put((name,None))
         time.sleep(2)
 def open_session(n,sid):
