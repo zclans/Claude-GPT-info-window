@@ -2,9 +2,11 @@ import os,sys,json,subprocess as sp,shutil,threading
 from pathlib import Path
 root=Path(__file__).resolve().parent
 work=Path(os.environ['USERPROFILE'])/'AppData/Local/LLMSessionEmpty'
-def run(args,timeout=45):
+QUERY_FLAGS=sp.CREATE_NO_WINDOW | sp.BELOW_NORMAL_PRIORITY_CLASS
+
+def run(args,timeout=45,*,lookup=False):
     work.mkdir(exist_ok=True)
-    return sp.run(args,cwd=work,capture_output=True,text=True,encoding='utf8',errors='replace',creationflags=sp.CREATE_NO_WINDOW,timeout=timeout)
+    return sp.run(args,cwd=work,capture_output=True,text=True,encoding='utf8',errors='replace',creationflags=QUERY_FLAGS if lookup else sp.CREATE_NO_WINDOW,timeout=timeout)
 def codex():
     config=root/'codex.path'
     if config.is_file():
@@ -12,12 +14,12 @@ def codex():
         if exe.is_file():return str(exe)
     exe=shutil.which('codex.exe')
     if exe:return exe
-    location=run(['powershell.exe','-NoProfile','-Command','(Get-AppxPackage OpenAI.Codex).InstallLocation']).stdout.strip()
+    location=run(['powershell.exe','-NoProfile','-Command','(Get-AppxPackage OpenAI.Codex).InstallLocation'],lookup=True).stdout.strip()
     if not location:raise FileNotFoundError()
     return str(Path(location)/'app/resources/codex.exe')
 def query():
     work.mkdir(exist_ok=True)
-    with sp.Popen([codex(),'app-server','--stdio'],cwd=work,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,encoding='utf8',creationflags=sp.CREATE_NO_WINDOW) as p:
+    with sp.Popen([codex(),'app-server','--stdio'],cwd=work,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,encoding='utf8',creationflags=QUERY_FLAGS) as p:
         timer=threading.Timer(35,p.kill)
         timer.start()
         try:

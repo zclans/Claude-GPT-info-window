@@ -72,11 +72,45 @@ def tick(n):
     except Exception:ok=False
     report(n,'OK 수신 · 한도 재확인 예정' if ok else '전송 미확인 · 중복 발송 보류',result=ok)
     return 180 if n=='Claude' else 15
+QUERY_GAP=30
+anchor=now()
+
+def slot(n,t):
+    first=anchor+(QUERY_GAP if n=='Codex' else 0)
+    return t+(first-t)%USAGE_INTERVAL
+
+def priority_deadline(d,t,regular):
+    # An initial or resumed lookup must not delay a pending reset check.
+    reset=d.get('reset') or d.get('lastReset')
+    if not reset or d.get('hold',0)>t or (d.get('weekly') or 0)>=100:return regular
+    return min(regular,max(t,reset+180))
+
 def worker(n):
+    global anchor
     event=events[n]
+    until=priority_deadline(state[n],now(),anchor+(QUERY_GAP if n=='Codex' else 0))
     while True:
+        t=now()
+        if not allowed(t) and state[n].get('checked'):
+            # Re-align both workers after overnight idle.
+            morning=local(t).replace(hour=11,minute=0,second=0,microsecond=0)
+            if morning<=local(t):morning+=dt.timedelta(days=1)
+            anchor=int(morning.timestamp())
+            until=priority_deadline(state[n],anchor,slot(n,anchor))
+        if t<until and not event.is_set():
+            event.wait(min(5,until-t))
+            continue
         event.clear()
-        started=now()
+        if not state[n]['on']:
+            event.wait(60)
+            until=now()
+            continue
+        if t-until>QUERY_GAP and allowed(t):
+            # Both timers may have expired while Windows was asleep.
+            with lock:
+                if t-anchor>QUERY_GAP:anchor=t
+                until=priority_deadline(state[n],t,anchor+(QUERY_GAP if n=='Codex' else 0))
+            if until>t:continue
         try:delay=tick(n)
         except PermissionError:
             report(n,'구독 로그인 확인 필요')
@@ -85,11 +119,9 @@ def worker(n):
             detail=str(e) if n=='Claude' and type(e)==RuntimeError else type(e).__name__
             report(n,'조회 실패 · 전송 보류 ('+detail+')',failed=now())
             delay=USAGE_INTERVAL
-        until=min(now()+delay,started+USAGE_INTERVAL)
-        while now()<until and not event.wait(min(5,max(0,until-now()))):
-            if not allowed(now()) and state[n].get('checked'):
-                while not allowed(now()) and not event.wait(5):pass
-                break
+        finished=now()
+        # Extra checks (reset, retry, post-send) do not shift the regular slots.
+        until=min(finished+delay,slot(n,finished+1))
 class Page(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def valid(self):return self.headers.get('Host')==f'127.0.0.1:{PORT}'

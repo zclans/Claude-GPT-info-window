@@ -309,8 +309,14 @@ def composite_text():
 alert_items={}
 
 
+last_display=None
+def usage_display(now):
+    return tuple((reset_pair(d.get('reset'),now),weekly_label(d.get('weeklyReset'),now),
+                  d.get('used'),d.get('weekly'),d.get('msg'),d.get('on'))
+                 for d in (data.get(n,{}) for n in colors))
+
 def draw(event=None):
-    global summary_top
+    global summary_top,last_display
     w,h=app.winfo_width()/scale,app.winfo_height()/scale
     if w<MIN_W-1:return
     canvas.delete('all')
@@ -330,14 +336,15 @@ def draw(event=None):
     extra=min(1,max(0,(h-MIN_H)/80))
     bottom=87+extra*26
     now=time.time()
+    last_display=usage_display(now)
     for i,(n,color) in enumerate(colors.items()):
         d=data.get(n,{})
         x=gap+i*(width+gap)
         box(x,7,x+width,bottom,panel)
         pad=6 if narrow else 9
         l,r=x+pad,x+width-pad
-        timing=reset_pair(d.get('reset'),now)
-        for j,(label,key) in enumerate([(timing,'used'),(weekly_label(d.get('weeklyReset'),now),'weekly')]):
+        timing,weekly=last_display[i][:2]
+        for j,(label,key) in enumerate([(timing,'used'),(weekly,'weekly')]):
             val=d.get(key)
             y=23+extra*6+j*(35+extra*12)
             label_id=text(l,y,label,11 if narrow else 12)
@@ -402,10 +409,14 @@ def draw(event=None):
             box(gap,y-10,x,y+10,panel)
             box(w-gap-4,y-10,w-gap,y+10,panel)
             box(w-gap,y-10,w,y+10,bg)
-        else:
-            while summary and canvas.bbox(item)[2]>px(w-gap-4):
-                summary=summary[:-1]
-                canvas.itemconfigure(item,text=summary+'…')
+        elif overflow>0 and summary:
+            lo,hi=0,len(summary)
+            while hi-lo>1:
+                mid=(lo+hi)//2
+                canvas.itemconfigure(item,text=summary[:mid]+'…')
+                if canvas.bbox(item)[2]<=px(w-gap-4):lo=mid
+                else:hi=mid
+            canvas.itemconfigure(item,text=summary[:lo]+'…')
         logo(n,gap+6,y,16)
     composite_text()
 
@@ -430,9 +441,10 @@ def poll():
     if not results.empty():
         item=results.get()
         busy=False
+        dirty|=online!=(item is not None)
         online=item is not None
         if online:data=item
-        dirty=True
+        dirty|=last_display!=usage_display(time.time())
     if dirty:draw()
     if changed:flash()
 def refresh():

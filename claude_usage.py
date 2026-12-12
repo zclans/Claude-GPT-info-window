@@ -7,13 +7,25 @@ cli=shutil.which('claude.exe') or next(
     (Path.home()/'AppData/Local/Microsoft/WinGet/Packages').glob('Anthropic.ClaudeCode_*/claude.exe'),
     Path.home()/'.local/bin/claude.exe')
 def auth():
-    a=json.loads(run([cli,'auth','status']).stdout)
+    a=json.loads(run([cli,'auth','status'],lookup=True).stdout)
     return (a.get('authMethod'),a.get('subscriptionType'),a.get('loggedIn'))
+def lower_pty_priority(pid):
+    # ConPTY does not expose creation flags. Target only our own CLI process.
+    import ctypes as c
+    from ctypes import wintypes as w
+    k=c.windll.kernel32
+    k.OpenProcess.restype=w.HANDLE
+    h=w.HANDLE(k.OpenProcess(0x0200,False,pid))
+    if h:
+        try:k.SetPriorityClass(h,sp.BELOW_NORMAL_PRIORITY_CLASS)
+        finally:k.CloseHandle(h)
+
 def screen_usage(debug=False):
     work.mkdir(exist_ok=True)
     if any(work.iterdir()): raise ValueError('workspace')
     env=dict(os.environ,LANG='en_US.UTF-8',LC_ALL='en_US.UTF-8',DISABLE_TELEMETRY='1',CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1')
     p=PtyProcess.spawn([str(cli),'--strict-mcp-config','--setting-sources','local','--no-chrome','--effort','low','--model','haiku'],cwd=str(work),env=env,dimensions=(50,140))
+    lower_pty_priority(p.pid)
     screen=pyte.Screen(140,50)
     stream=pyte.Stream(screen)
     def reader():
@@ -94,7 +106,7 @@ def isolated_usage():
     exe=Path(sys.executable).with_name('python.exe')
     for attempt in range(2):
         try:
-            result=run([exe,Path(__file__).resolve()],40)
+            result=run([exe,Path(__file__).resolve()],40,lookup=True)
             if result.returncode==0:return json.loads(result.stdout)
             reason=result.stdout.strip()
             if not re.fullmatch(r'[a-zA-Z_]+:\w+:\d+:-?\d+',reason):reason='usage'

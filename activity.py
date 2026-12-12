@@ -1,7 +1,10 @@
 """Read-only desktop activity. Keep response previews in memory only."""
 import json,re,sqlite3,time,hashlib
 from pathlib import Path
-from contextlib import closing
+from contextlib import contextmanager
+from threading import local
+from functools import lru_cache
+import os
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,6 +21,7 @@ class Event:
     ts:float
     preview:str=''
     unread:bool=False
+    viewed:bool=False
 
 def brief(text):
     text=re.sub(r':codex-annotation\{[^}]*\}', '',str(text or ''))
@@ -37,6 +41,39 @@ def asks(text):
 def ro(name):
     return sqlite3.connect((CODEX/name).as_uri()+'?mode=ro',uri=True,timeout=.5)
 
+_reader=local()
+
+@contextmanager
+def snapshot(name):
+    # Keep SQLite's page cache, but never hold a read transaction between polls.
+    path=CODEX/name
+    info=path.stat()
+    identity=(path,info.st_ino,info.st_ctime_ns)
+    previous,db=getattr(_reader,name,(None,None))
+    if previous!=identity:
+        if db is not None:db.close()
+        db=ro(name)
+        setattr(_reader,name,(identity,db))
+    try:
+        db.execute('BEGIN')
+        yield db
+        db.rollback()
+    except BaseException:
+        delattr(_reader,name)
+        db.close()
+        raise
+
+@lru_cache(maxsize=192)
+def final_preview(db,sid,tid,final):
+    item=db.execute("""SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=?
+        AND item_id=? AND item_type='agentMessage'""",(sid,tid,final)).fetchone()
+    if not item:raise LookupError()
+    j=json.loads(item[0])
+    text=j.get('text') or ''
+    waiting=bool(j.get('questions')) or asks(text)
+    if not text and j.get('questions'):text=j['questions'][0].get('title','')
+    return waiting,brief(text)
+
 def codex_children(db,edges):
     # An open relationship can outlive the actual child task.
     parents={child:parent for parent,child in edges}
@@ -54,36 +91,31 @@ def codex_children(db,edges):
 
 def codex():
     states={}; latest=(0,'')
-    with closing(ro('state_5.sqlite')) as db:
+    with snapshot('state_5.sqlite') as db:
         edges=db.execute("""SELECT e.parent_thread_id,e.child_thread_id FROM thread_spawn_edges e
             JOIN threads t ON t.id=e.child_thread_id WHERE t.archived=0 AND e.status='open'""").fetchall()
-        threads=db.execute("""SELECT t.id,r.first_unread_turn FROM threads t
+        threads=db.execute("""SELECT t.id,r.first_unread_turn,r.last_published_turn FROM threads t
             LEFT JOIN thread_read_receipts r ON r.thread_id=t.id
             WHERE t.archived=0 AND t.source IN ('vscode','cli') AND t.agent_role IS NULL
             ORDER BY updated_at DESC LIMIT 128""").fetchall()
-    with closing(ro('thread_history_1.sqlite')) as db:
-        db.execute('BEGIN')
+    with snapshot('thread_history_1.sqlite') as db:
         active=codex_children(db,edges)
         children={child for _,child in edges}
-        for sid,unread in threads:
+        for sid,unread,published in threads:
             if sid in children:continue
             row=db.execute("""SELECT turn_id,status,started_at,completed_at,final_agent_item_id
                 FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1""",(sid,)).fetchone()
             if not row:continue
             tid,status,start,end,final=row
+            # Receipts can still refer to the previous turn while a new one runs.
+            viewed=published==tid and not unread
             if status=='completed' and final:
-                item=db.execute("""SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=?
-                    AND item_id=? AND item_type='agentMessage'""",(sid,tid,final)).fetchone()
-                if not item:continue
-                j=json.loads(item[0])
-                text=j.get('text') or ''
-                waiting=bool(j.get('questions')) or asks(text)
+                try:waiting,preview=final_preview(db,sid,tid,final)
+                except LookupError:continue
                 if not waiting and active.get(sid,0)>(end or start or 0):continue
-                if not text and j.get('questions'):text=j['questions'][0].get('title','')
                 stamp=end or start or 0
-                preview=brief(text)
                 if stamp>latest[0] and preview:latest=(stamp,preview,sid)
-                states[sid]=Event(tid,'wait' if waiting else 'done',stamp,preview,bool(unread))
+                states[sid]=Event(tid,'wait' if waiting else 'done',stamp,preview,bool(unread),viewed)
             elif status in ('inProgress','waitingOnApproval','waitingOnUserInput'):
                 # Only explicit question/approval events, not ordinary long-running tools.
                 request=db.execute("""SELECT item_id,item_type,item_json,created_at_ms FROM thread_items
@@ -95,7 +127,7 @@ def codex():
                 if marker.is_file():
                     issued=marker.stat().st_mtime
                     if time.time()-issued<86400 and (not request or request[3]/1000<=issued):
-                        states[sid]=Event(str(issued),'wait',issued,'승인 요청')
+                        states[sid]=Event(str(issued),'wait',issued,'승인 요청',viewed=viewed)
                         continue
                 if not request:continue
                 ident,kind,raw,ms=request
@@ -106,7 +138,7 @@ def codex():
                     or kind in ('requestUserInput','approvalRequest','userInputRequest','requestApproval'))
                 if waiting:
                     body=(j.get('questions') or [{}])[0].get('title') or j.get('text') or '확인 요청'
-                    states[sid]=Event(ident,'wait',ms/1000,brief(body))
+                    states[sid]=Event(ident,'wait',ms/1000,brief(body),viewed=viewed)
             if status!='completed' and (start or 0)>latest[0]:
                 prev=db.execute("""SELECT t.completed_at,json_extract(i.item_json,'$.text')
                     FROM thread_turns t JOIN thread_items i ON i.thread_id=t.thread_id AND i.turn_id=t.turn_id
@@ -184,20 +216,43 @@ def assistant_excerpt(j):
                                 if isinstance(x,dict) and x.get('type')=='text')
     return ''
 
+@lru_cache(maxsize=256)
+def session_fields(path,mtime,size,created):
+    # Retain only notification metadata, not full session documents.
+    j=json.loads(Path(path).read_bytes())
+    fields=('entrypoint sessionId status statusUpdatedAt startedAt isArchived recordKind '
+            'cliSessionId lastTurnEdgeAt lastFocusedAt lastAssistantUuid postTurnSummaryFor '
+            'lastAssistantCliSessionId interruptedAwaitingPerson lastActivityAt latestUserFrameAt')
+    result={k:j[k] for k in fields.split() if k in j}
+    s=j.get('postTurnSummary') or {}
+    result['postTurnSummary']={k:s[k] for k in (
+        'summarizes_uuid','status_detail','asks_user','needs_action','status_category') if k in s}
+    return result
+
+def sessions(folder):
+    # Windows provides timestamps and size in the directory enumeration itself.
+    if not folder.is_dir():return
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not entry.name.lower().endswith('.json') or not entry.is_file():continue
+            try:
+                stat=entry.stat()
+                yield session_fields(entry.path,stat.st_mtime_ns,stat.st_size,stat.st_ctime_ns)
+            except FileNotFoundError:continue
+
 def claude():
     states={};latest=(0,'')
     live={}
-    for p in (CLAUDE/'sessions').glob('*.json'):
-        s=json.loads(p.read_bytes())
+    for s in sessions(CLAUDE/'sessions'):
         if s.get('entrypoint')=='claude-desktop':live[s.get('sessionId')]=s
     if not DESKTOP.is_dir():raise FileNotFoundError()
-    for p in DESKTOP.glob('*/*/*.json'):
-        j=json.loads(p.read_bytes())
+    for j in (j for folder in DESKTOP.glob('*/*') for j in sessions(folder)):
         if j.get('isArchived') or j.get('recordKind')!='ccd':continue
         sid=j['sessionId']
         session=live.get(j.get('cliSessionId'),{})
         status=session.get('status','')
         stamp=(j.get('lastTurnEdgeAt') or 0)/1000
+        focused=(j.get('lastFocusedAt') or 0)/1000
         uid=j.get('lastAssistantUuid')
         s=j.get('postTurnSummary') or {}
         current=uid and uid in (s.get('summarizes_uuid'),j.get('postTurnSummaryFor'))
@@ -208,12 +263,12 @@ def claude():
             preview=brief(raw)
         if status in ('waiting','blocked','needs_input','waiting_for_input','permission','awaiting_input') or j.get('interruptedAwaitingPerson'):
             ts=(session.get('statusUpdatedAt') or j.get('lastActivityAt') or 0)/1000
-            states[sid]=Event(str(ts),'wait',ts,'입력 또는 승인 요청')
+            states[sid]=Event(str(ts),'wait',ts,'입력 또는 승인 요청',viewed=0<ts<=focused)
         elif (status not in ('busy','running','working') and (current or raw) and stamp and
               stamp*1000>=(j.get('latestUserFrameAt') or 0)):
             waiting=(s.get('asks_user') or s.get('needs_action') or s.get('status_category')=='blocked') if current else asks(raw)
             if not waiting and session and claude_children(session,stamp):continue
-            states[sid]=Event(uid,'wait' if waiting else 'done',stamp,preview)
+            states[sid]=Event(uid,'wait' if waiting else 'done',stamp,preview,viewed=stamp<=focused)
         if preview and stamp>latest[0]:latest=(stamp,preview,sid)
     return states,latest
 
@@ -243,6 +298,10 @@ class Monitor:
         changed=False
         for sid,e in states.items():
             prior=(old or {}).get(sid)
+            # A direct visit updates only the receipt, not the message key.
+            if e.viewed:
+                marks.pop(sid,None)
+                continue
             if prior and prior.key==e.key and prior.kind==e.kind:
                 continue
             recent=e.ts>=self.started-1
