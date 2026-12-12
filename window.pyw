@@ -35,7 +35,10 @@ def reset_pair(t,now):
     return f'{hours}:{minutes:02d} / {fmt(t)}'
 
 def weekly_label(t,now):
-    return 'd'+str(math.ceil((t-now)/86400)) if t and t>now else '—'
+    if not t or t<=now:return '—'
+    remaining=t-now
+    if remaining<=86400:return f'{math.ceil(remaining/3600)}h'
+    return 'd'+str(math.ceil(remaining/86400))
 
 if __name__=='__main__' and restore_existing():raise SystemExit
 app = tk.Tk()
@@ -48,7 +51,8 @@ def monitor_scale():return (user.GetDpiForWindow(hwnd) or 96)/96
 scale=monitor_scale()
 def px(n): return round(n*scale)
 def font(size,bold=False): return ('Malgun Gothic',-px(size),'bold' if bold else 'normal')
-MIN_W,MIN_H=244,148
+dual=prefs.with_name('dual-codex.enabled').is_file()
+MIN_W,MIN_H=(366 if dual else 244),148
 app.minsize(px(MIN_W),px(MIN_H))
 if not cfg.get('compact'):
     cfg.update(compact=True,h=max(188,cfg.get('h',264)-30))
@@ -58,6 +62,8 @@ if not cfg.get('inline_time'):
     cfg.update(inline_time=True,h=max(MIN_H,cfg['h']-16))
 if not cfg.get('full_bars'):
     cfg.update(full_bars=True,h=MIN_H if cfg['h']==172 else cfg['h'])
+if dual!=cfg.get('dual',False):
+    cfg.update(dual=dual,w=max(MIN_W,round(cfg['w']*(1.5 if dual else 2/3))))
 logical=[cfg['w'],cfg['h']]
 app.geometry('%dx%d'%tuple(map(px,logical)))
 icon = tk.PhotoImage(width=32,height=32)
@@ -82,7 +88,7 @@ updates=queue.Queue()
 rows={}
 marquees={}
 dot_targets={}
-percent_targets={}
+grid_targets={}
 failed_open={}
 summary_top=0
 flashes=0
@@ -311,10 +317,14 @@ alert_items={}
 
 
 last_display=None
+def columns():
+    if not dual:return colors
+    return {**colors,'Codex2':'#309887' if light else '#61cdba'}
+
 def usage_display(now):
     return tuple((reset_pair(d.get('reset'),now),weekly_label(d.get('weeklyReset'),now),
                   d.get('used'),d.get('weekly'),d.get('msg'),d.get('on'))
-                 for d in (data.get(n,{}) for n in colors))
+                 for d in (data.get(n,{}) for n in columns()))
 
 def draw(event=None):
     global summary_top,last_display
@@ -325,23 +335,25 @@ def draw(event=None):
     rows.clear()
     marquees.clear()
     dot_targets.clear()
-    percent_targets.clear()
+    grid_targets.clear()
     alert_items.clear()
     def text(x,y,s,size=12,color=fg,bold=False,right=False,**kw):
         return canvas.create_text(px(x),px(y),text=s,anchor='e' if right else 'w',
             font=font(size,bold),fill=color,**kw)
     def box(x,y,r,b,c):
         canvas.create_rectangle(px(x),px(y),px(r),px(b),fill=c,outline='')
-    narrow=w<310
+    cols=columns()
+    narrow=w<155*len(cols)
     gap=4 if narrow else 7
-    width=(w-3*gap)/2
+    width=(w-gap*(len(cols)+1))/len(cols)
     extra=min(1,max(0,(h-MIN_H)/80))
     bottom=87+extra*26
     now=time.time()
     last_display=usage_display(now)
-    for i,(n,color) in enumerate(colors.items()):
+    for i,(n,color) in enumerate(cols.items()):
         d=data.get(n,{})
         x=gap+i*(width+gap)
+        grid_targets[n]=(px(x-gap/2),px(x+width+gap/2))
         box(x,7,x+width,bottom,panel)
         pad=6 if narrow else 9
         l,r=x+pad,x+width-pad
@@ -352,8 +364,6 @@ def draw(event=None):
             label_id=text(l,y,label,11 if narrow else 12)
             ink=fg
             pct=text(r,y,'—' if val is None else f'{100-val:.0f}%',12 if narrow else 13,ink,True,True)
-            if val is not None:
-                percent_targets[n,key]=canvas.bbox(pct)
             for size in (11,10,9):
                 if canvas.bbox(label_id)[2]+px(2)<=canvas.bbox(pct)[0]:break
                 canvas.itemconfigure(label_id,font=font(size))
@@ -365,7 +375,11 @@ def draw(event=None):
                     right-=px(10)
                 kinds=[k for k in ('done','wait') if k in monitor.markers.get(n,{}).values()]
                 spacing=px(4)
-                size=min(px(16),(right-left-spacing*(len(kinds)-1))//max(1,len(kinds)))
+                if len(kinds)==2 and right-left<px(32):
+                    spacing=px(2)
+                    canvas.itemconfigure(label_id,font=font(9))
+                    left=canvas.bbox(label_id)[2]+px(2)
+                size=max(px(4),min(px(16),(right-left-spacing*(len(kinds)-1))//max(1,len(kinds))))
                 for idx,kind in enumerate(kinds):
                     x1=left+idx*(size+spacing)
                     x2=x1+size
@@ -393,7 +407,9 @@ def draw(event=None):
     paint_bars()
     box(gap,bottom+7,w-gap,h-5,panel)
     divider='#d3dae4' if light else '#505560'
-    canvas.create_line(px(w/2),px(15),px(w/2),px(bottom-6),fill=divider,width=1)
+    for i in range(1,len(cols)):
+        mid=px(gap/2+i*(width+gap))
+        canvas.create_line(mid,px(15),mid,px(bottom-6),fill=divider,width=1)
     canvas.create_line(px(gap+6),px(bottom+3),px(w-gap-6),px(bottom+3),fill=divider,width=1)
     summary_top=px(bottom+7)
     for i,(n,color) in enumerate(colors.items()):
@@ -519,37 +535,39 @@ def edge(e):
     return y+x
 
 drag=None
-def percent_at(e):
-    pad=px(2)
-    for (name,_),(l,t,r,b) in percent_targets.items():
-        if l-pad<=e.x<r+pad and t-pad<=e.y<b+pad:return name
+pending_click=None
+def grid_at(e):
+    if edge(e) or not 0<=e.y<summary_top:return None
+    for name,(left,right) in grid_targets.items():
+        if not left<=e.x<right:continue
+        # Split overlapping hit areas at the midpoint between the two markers.
+        pad=px(3)
+        hits=[(abs(2*e.x-l-r),sid) for (n,_),(l,t,r,b,sid) in dot_targets.items()
+              if n==name and l-pad<=e.x<r+pad and t-pad<=e.y<b+pad and sid]
+        return name,min(hits)[1] if hits else None
 
 def begin(e):
-    global drag
+    global drag,pending_click
     drag=None
+    pending_click=grid_at(e)
     if not edge(e) and summary_top<=e.y<summary_top+px(43):
         name='Claude' if e.y<summary_top+px(22) else 'Codex'
         open_session(name,rows.get(name))
         return
-    for (name,kind),(x1,y1,x2,y2,sid) in dot_targets.items():
-        if x1<=e.x<x2 and y1<=e.y<y2:
-            open_session(name,sid)
-            return
-    target=percent_at(e)
-    if target and not edge(e):
-        try:focus_app(target)
-        except OSError:app.bell()
-        return
     drag=(edge(e),e.x_root,e.y_root,app.winfo_rootx(),app.winfo_rooty(),app.winfo_width(),app.winfo_height())
 def motion(e):
+    global pending_click
     if not drag:
         side=edge(e)
-        hover=percent_at(e) or any(l<=e.x<r and t<=e.y<b for l,t,r,b,_ in dot_targets.values())
+        hover=grid_at(e)
         app.configure(cursor={'n':'size_ns','s':'size_ns','e':'size_we','w':'size_we',
             'nw':'size_nw_se','se':'size_nw_se','ne':'size_ne_sw','sw':'size_ne_sw'}.get(side,'hand2' if hover else 'arrow'))
         return
     side,sx,sy,x,y,w,h=drag
     dx,dy=e.x_root-sx,e.y_root-sy
+    if pending_click:
+        if max(abs(dx),abs(dy))<px(4):return
+        pending_click=None
     if not side:
         user.SetWindowPos(hwnd,0,x+dx,y+dy,0,0,0x15)
         return
@@ -558,9 +576,19 @@ def motion(e):
     logical[:]=[round(nw/scale),round(nh/scale)]
     user.SetWindowPos(hwnd,0,x+(w-nw if 'w' in side else 0),y+(h-nh if 'n' in side else 0),nw,nh,0x14)
 def release(e):
-    global drag
+    global drag,pending_click
+    action=pending_click
+    pending_click=None
+    start=drag
     drag=None
     motion(e)
+    if not action or not start or max(abs(e.x_root-start[1]),abs(e.y_root-start[2]))>=px(4):return
+    name,sid=action
+    if sid:
+        if monitor.markers.get(name,{}).get(sid):open_session(name,sid)
+    else:
+        try:focus_app('Codex' if name=='Codex2' else name)
+        except OSError:app.bell()
 
 def init_window():
     global hwnd,glass
@@ -594,13 +622,13 @@ menu=tk.Menu(app,tearoff=False)
 menu.add_command(label='항상 위 전환',accelerator='Ctrl+T',command=pin)
 pin(False)
 def show_menu(e):
-    for idx,n in enumerate(colors,1):
+    for idx,n in enumerate(columns(),1):
         on=data.get(n,{}).get('on',False)
-        menu.entryconfigure(idx,label=n+' 자동 시작 '+('끄기' if on else '켜기'),
+        menu.entryconfigure(idx,label=({'Codex':'Codex 1','Codex2':'Codex 2'}.get(n,n) if dual else n)+' 자동 시작 '+('끄기' if on else '켜기'),
                             state='normal' if online else 'disabled')
-    menu.entryconfigure(4,label='트레이로 숨기기' if user.IsWindowVisible(hwnd) else '창 열기')
+    menu.entryconfigure(len(columns())+2,label='트레이로 숨기기' if user.IsWindowVisible(hwnd) else '창 열기')
     menu.tk_popup(e.x_root,e.y_root)
-for n in colors:
+for n in columns():
     menu.add_command(label=n,command=lambda name=n:request(name))
 menu.add_separator()
 menu.add_command(label='트레이로 숨기기',command=toggle_window)

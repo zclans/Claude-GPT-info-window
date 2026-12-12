@@ -3,10 +3,12 @@ from claude_usage import cli,auth,isolated_usage
 import time,threading,http.server,datetime as dt
 PORT=18751
 USAGE_INTERVAL=5*60
-names=['Claude','Codex']
+names=['Claude','Codex']+(['Codex2'] if dual else [])
 lock=threading.RLock()
 path=root/'state.json'
 state=json.loads(path.read_text(encoding='utf8')) if path.exists() else {**{n:{'on':True} for n in names},'logs':[]}
+if dual:state.setdefault('Codex2',{'on':True})
+else:state.pop('Codex2',None)
 events={n:threading.Event() for n in names}
 def now():return int(time.time())
 def local(t):return dt.datetime.fromtimestamp(t,dt.timezone(dt.timedelta(hours=9)))
@@ -28,7 +30,7 @@ def check(n):
         method,plan,ok=auth()
         if not ok or method!='claude.ai' or plan!='pro':raise PermissionError()
         return isolated_usage()
-    v=query()['codex']
+    v=query(n)['codex']
     a,b=v['primary'],v['secondary']
     if a['windowDurationMins']!=300 or b['windowDurationMins']!=10080:raise ValueError()
     return a['usedPercent'],a.get('resetsAt'),b['usedPercent'],b.get('resetsAt')
@@ -36,7 +38,7 @@ def send(n):
     if n=='Claude':
         result=run([cli,'-p','Reply only OK','--model','haiku','--effort','low','--tools','','--no-session-persistence','--strict-mcp-config','--setting-sources','local','--no-chrome','--system-prompt','Reply only OK.','--output-format','json'],90)
         return result.returncode==0 and json.loads(result.stdout)['result'].strip()=='OK'
-    result=run([codex(),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-m','gpt-6-luna','-c','model_reasoning_effort="low"','Reply only OK. Do not use tools.'],90)
+    result=run([codex(),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-m','gpt-6-luna','-c','model_reasoning_effort="low"','Reply only OK. Do not use tools.'],90,env=codex_env(n))
     return result.returncode==0 and result.stdout.strip()=='OK'
 def decide(d,t,used,reset,weekly):
     if weekly>=100:return '주간 한도 소진',USAGE_INTERVAL
@@ -46,12 +48,13 @@ def decide(d,t,used,reset,weekly):
     if d.get('hold',0)>t:return '중복 방지 대기',min(USAGE_INTERVAL,d['hold']-t)
     due=max(reset or 0,d.get('lastReset',0))+180
     if t<due:return '초기화 후 3분 대기',due-t
-    if not allowed(t):return '운영 시간 외',60
+    if not allowed(t):
+        # Only sending is time-limited. Keep reading quotas on the normal cadence.
+        return '자동 전송 시간 외',USAGE_INTERVAL
     return '전송',0
 def tick(n):
     d=state[n]
     if not d['on']:return 60
-    if not allowed(now()) and d.get('checked'):return 60
     used,r,w,wr=check(n)
     t=now()
     if not (0<=used<=100 and 0<=w<=100):raise ValueError()
@@ -76,11 +79,12 @@ QUERY_GAP=30
 anchor=now()
 
 def slot(n,t):
-    first=anchor+(QUERY_GAP if n=='Codex' else 0)
+    first=anchor+(QUERY_GAP*names.index(n))
     return t+(first-t)%USAGE_INTERVAL
 
 def priority_deadline(d,t,regular):
     # An initial or resumed lookup must not delay a pending reset check.
+    if not allowed(t):return regular
     reset=d.get('reset') or d.get('lastReset')
     if not reset or d.get('hold',0)>t or (d.get('weekly') or 0)>=100:return regular
     return min(regular,max(t,reset+180))
@@ -88,15 +92,9 @@ def priority_deadline(d,t,regular):
 def worker(n):
     global anchor
     event=events[n]
-    until=priority_deadline(state[n],now(),anchor+(QUERY_GAP if n=='Codex' else 0))
+    until=priority_deadline(state[n],now(),anchor+(QUERY_GAP*names.index(n)))
     while True:
         t=now()
-        if not allowed(t) and state[n].get('checked'):
-            # Re-align both workers after overnight idle.
-            morning=local(t).replace(hour=11,minute=0,second=0,microsecond=0)
-            if morning<=local(t):morning+=dt.timedelta(days=1)
-            anchor=int(morning.timestamp())
-            until=priority_deadline(state[n],anchor,slot(n,anchor))
         if t<until and not event.is_set():
             event.wait(min(5,until-t))
             continue
@@ -105,11 +103,11 @@ def worker(n):
             event.wait(60)
             until=now()
             continue
-        if t-until>QUERY_GAP and allowed(t):
+        if t-until>QUERY_GAP:
             # Both timers may have expired while Windows was asleep.
             with lock:
                 if t-anchor>QUERY_GAP:anchor=t
-                until=priority_deadline(state[n],t,anchor+(QUERY_GAP if n=='Codex' else 0))
+                until=priority_deadline(state[n],t,anchor+(QUERY_GAP*names.index(n)))
             if until>t:continue
         try:delay=tick(n)
         except PermissionError:
@@ -122,6 +120,11 @@ def worker(n):
         finished=now()
         # Extra checks (reset, retry, post-send) do not shift the regular slots.
         until=min(finished+delay,slot(n,finished+1))
+        # Don't postpone the first eligible send past the opening of the window.
+        if local(finished).hour<11:
+            opening=local(finished).replace(hour=11,minute=0,second=0,microsecond=0)
+            if int(opening.timestamp())<until:
+                until=priority_deadline(state[n],int(opening.timestamp()),until)
 class Page(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def valid(self):return self.headers.get('Host')==f'127.0.0.1:{PORT}'

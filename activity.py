@@ -94,10 +94,18 @@ def codex():
     with snapshot('state_5.sqlite') as db:
         edges=db.execute("""SELECT e.parent_thread_id,e.child_thread_id FROM thread_spawn_edges e
             JOIN threads t ON t.id=e.child_thread_id WHERE t.archived=0 AND e.status='open'""").fetchall()
+        config=Path(__file__).with_name('dual-codex.enabled')
+        owner_filter=''
+        params=()
+        if config.is_file():
+            owner=json.loads(config.read_text())['Codex']
+            db.create_function('owner_hash',1,lambda uid:hashlib.sha256(uid.encode()).hexdigest() if uid else None)
+            owner_filter=' AND owner_hash(t.creator_user_id)=? '
+            params=(owner,)
         threads=db.execute("""SELECT t.id,r.first_unread_turn,r.last_published_turn FROM threads t
             LEFT JOIN thread_read_receipts r ON r.thread_id=t.id
             WHERE t.archived=0 AND t.source IN ('vscode','cli') AND t.agent_role IS NULL
-            ORDER BY updated_at DESC LIMIT 128""").fetchall()
+            """+owner_filter+" ORDER BY updated_at DESC LIMIT 128",params).fetchall()
     with snapshot('thread_history_1.sqlite') as db:
         active=codex_children(db,edges)
         children={child for _,child in edges}

@@ -2,7 +2,7 @@
 
 Claude Code와 Codex의 **5시간·주간 잔여량, 초기화 시각, 작업 알림**을 한눈에 보는 Windows용 미니 위젯입니다. 두 앱을 번갈아 열지 않아도 작업이 끝났는지, 내 답변이 필요한지 확인할 수 있습니다.
 
-- **5시간 또는 주간 잔여 퍼센트**를 클릭하면 해당 앱을 앞으로 가져옵니다. 특정 세션으로 이동하지 않으며, 앱이 꺼져 있으면 실행합니다.
+- **상단 사용량 칸**에서 알림 표시를 제외한 영역을 클릭하면 해당 앱을 앞으로 가져옵니다. 특정 세션으로 이동하지 않으며, 앱이 꺼져 있으면 실행합니다. 드래그하면 위젯을 이동합니다.
 - **파란색**은 작업 완료, **빨간색**은 답변·승인 대기입니다. 알림을 클릭하면 해당 세션으로 이동합니다. 파란 표시는 알림을 누르거나 앱에서 직접 읽으면 사라집니다. 빨간 표시는 세션을 열어도 유지되며, 답변·승인·거절 또는 작업 재개·취소로 대기 상태가 끝나면 사라집니다. 같은 서비스에 다른 대기 요청이 남아 있으면 빨간 표시도 남습니다.
 - 새 알림이 오면 창이 두 번 깜빡입니다. 하단에는 최근 응답의 요약이나 발췌가 표시됩니다.
 - 우클릭으로 항상 위에 표시하거나 트레이로 숨길 수 있습니다. 배경은 Windows 테마와 투명 효과 설정을 따릅니다.
@@ -47,9 +47,45 @@ py -3 -m venv .venv
 
 서버 실행 후 [로컬 관리 화면](http://127.0.0.1:18751/)에서도 상태를 볼 수 있습니다. 예약 작업은 서버만 시작합니다. 위젯은 위의 마지막 명령으로 다시 열 수 있습니다.
 
+## 선택 사항: Codex 계정 두 개 연결하기
+
+기본은 Claude와 Codex 두 칸입니다. 두 계정을 연결하면 오른쪽에 청록색 사용량 칸이 추가됩니다. 주간 초기화가 24시간 이내면 `d1` 대신 `24h`, `3h`처럼 남은 시간을 올림해 표시합니다.
+
+- 가운데 계정만 알림과 하단 메시지를 표시합니다. 두 Codex 칸 모두 클릭하면 계정이나 세션을 전환하지 않고 앱만 엽니다.
+- 두 계정은 사용량 조회와 초기화 후 자동 전송을 각각 수행합니다. **두 번째 계정도 기본적으로 자동 전송이 켜집니다.** 우클릭 메뉴에서 각각 변경할 수 있습니다.
+- 아래는 최초 설정용입니다. 위젯과 관리 서버를 종료한 상태에서 프로젝트 폴더의 PowerShell에서 실행하세요. 브라우저가 열리면 가운데에 둘 계정부터 차례로 로그인하세요. CLI의 `accountSession/list` 기능이 필요합니다.
+
+```powershell
+@'
+import json, os, subprocess
+import limits
+
+config = limits.root / "dual-codex.enabled"
+if config.exists():
+    raise SystemExit("Already configured")
+for folder in ("Codex1", "Codex2"):
+    home = limits.Path(os.environ["LOCALAPPDATA"]) / "LLM-Session" / folder
+    home.mkdir(parents=True, exist_ok=True)
+    print(folder, flush=True)
+    subprocess.run([limits.codex(), "login"], env=dict(os.environ, CODEX_HOME=str(home)), check=True)
+config.touch(exist_ok=False)
+try:
+    limits.dual = True
+    ids = {name: limits.query(name, identify=True) for name in ("Codex", "Codex2")}
+    if len(set(ids.values())) != 2:
+        raise SystemExit("Choose two different accounts")
+    config.write_text(json.dumps(ids))
+except BaseException:
+    config.unlink(missing_ok=True)
+    raise
+'@ | .\.venv\Scripts\python.exe -
+```
+
+설정 후 서버와 위젯을 다시 실행하세요. 계정 구분용 해시는 로컬 파일 `dual-codex.enabled`에만 저장되며 Git에서 제외됩니다. 이 파일과 로그인 폴더는 공유하지 마세요.
+
 ## 동작 및 개인정보
 
-- 운영 시간 중 각 서비스의 한도를 5분마다 조회합니다. 순간 부하를 줄이기 위해 두 정기 조회의 시작 시각을 30초 간격으로 나누고 조회 프로세스는 낮은 우선순위(Below Normal)로 실행합니다. 초기화 후 3분이 되는 시점의 확인은 정기 조회 순서를 기다리지 않습니다. 자동 요청은 Claude Haiku와 Codex GPT-6 Luna를 낮은 노력 수준으로 사용합니다. 해당 모델 또는 CLI가 지원되지 않으면 전송이 실패할 수 있습니다.
+- 각 서비스의 한도는 야간에도 5분마다 조회합니다. 한국 시간 11:00~23:00 제한은 자동 전송에만 적용됩니다. 순간 부하를 줄이기 위해 각 정기 조회의 시작 시각을 30초 간격으로 나누고 조회 프로세스는 낮은 우선순위(Below Normal)로 실행합니다. 초기화 후 3분이 되는 시점의 확인은 정기 조회 순서를 기다리지 않습니다. 자동 요청은 Claude Haiku와 Codex GPT-6 Luna를 낮은 노력 수준으로 사용합니다. 해당 모델 또는 CLI가 지원되지 않으면 전송이 실패할 수 있습니다.
 - 위젯은 로컬 세션 파일을 읽어 알림을 판별합니다. 응답 미리보기는 메모리에서만 처리하지만 화면 공유 시 보일 수 있습니다. 앱 버전이나 저장 형식에 따라 세션 이동·상태 감지가 제한될 수 있습니다.
 - 서버 상태와 최근 30일 이내의 상태 변경 기록은 `state.json`, 창 설정은 `window.json`에 저장됩니다. 두 파일 모두 Git에서 제외됩니다. 선택 사항인 `approval_signal.py`는 Codex PermissionRequest 훅에 연결한 경우에만 턴 ID 해시와 시각을 로컬에 남기며, 승인하거나 거절하지 않습니다.
 - Codex 실행 파일을 찾지 못한다면 프로젝트 폴더의 `codex.path`에 `codex.exe`의 전체 경로를 한 줄로 저장하세요.
