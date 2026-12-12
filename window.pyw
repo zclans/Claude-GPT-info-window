@@ -140,10 +140,22 @@ def open_session(n,sid):
         monitor.opened(n,sid)
     draw()
 
-def shift(age,distance):
-    if age<0 or age>=180:return 0
-    phase=age%(distance/32+2.5)
-    return min(distance,max(0,(phase-1)*32))
+def shift(age,period):
+    # Pixel-aligned copies: only the first lap pauses for one second.
+    speed=32*scale
+    laps=math.ceil((180-1)*speed/period)
+    travel=max(0,age-1)*speed
+    if age<0 or travel>=laps*period:return None
+    return round(travel)%period
+
+def position_ticker(item,offset):
+    _,left,cy,period,right,copy=marquees[item]
+    x=left+copy*period-offset
+    if item in moving_text:
+        layer,top=moving_text[item]
+        start=max(left,x)
+        layer.show(start,top,right-start,start-x,opacity)
+    else:canvas.coords(item,x+1,cy)
 
 bars={}
 transitions={}
@@ -197,15 +209,12 @@ def paint_bars():
 def animate():
     app.after(33 if marquees else 250,animate)
     now=time.time()
-    for item,(stamp,x,y,distance) in list(marquees.items()):
-        age=now-stamp
-        if age>=180:
+    for item,(stamp,_,_,period,_,_) in list(marquees.items()):
+        offset=shift(now-stamp,period)
+        if offset is None:
             draw()
             return
-        if item in moving_text:
-            layer,left,top,width=moving_text[item]
-            layer.show(left,top,width,px(shift(age,distance)),opacity)
-        else:canvas.coords(item,px(x-shift(age,distance)),px(y))
+        position_ticker(item,offset)
 
 def save():
     if app.state()=='normal':
@@ -295,15 +304,15 @@ def composite_text():
                 layer=overlay(key)
                 layer.render(r-x,b-y,canvas.itemcget(item,'fill'),label,abs(int(size)),weight=='bold')
                 if item in marquees:
-                    stamp,left,cy,distance=marquees[item]
-                    x=px(left)-1
-                    width=max(1,r-canvas.bbox(item)[0]-px(distance))
-                    layer.show(x,y,width,px(shift(time.time()-stamp,distance)),opacity)
-                    moving_text[item]=(layer,x,y,width)
+                    stamp,_,_,period,_,_=marquees[item]
+                    moving_text[item]=(layer,y)
+                    position_ticker(item,shift(time.time()-stamp,period) or 0)
                 else:layer.show(x,y,r-x,0,opacity)
                 canvas.itemconfigure(item,state='hidden')
                 used.add(key)
-            except OSError:continue
+            except OSError:
+                moving_text.pop(item,None)
+                used.discard(key)
         for key,(x,y,r,b,_) in dot_targets.items():
             item=alert_items[key]
             try:
@@ -336,6 +345,7 @@ def draw(event=None):
     bars.clear()
     rows.clear()
     marquees.clear()
+    moving_text.clear()
     dot_targets.clear()
     grid_targets.clear()
     alert_items.clear()
@@ -422,11 +432,16 @@ def draw(event=None):
         rows[n]=sid
         x=gap+28
         item=text(x,y,summary or '—',11)
-        overflow=canvas.bbox(item)[2]-px(w-gap-4)
-        if overflow>0 and 0<=now-stamp<180:
-            distance=overflow/scale
-            marquees[item]=(stamp,x,y,distance)
-            canvas.coords(item,px(x-shift(now-stamp,distance)),px(y))
+        left,_,end,_=canvas.bbox(item)
+        right=px(w-gap-4)
+        overflow=end-right
+        period=end-left+px(24)
+        offset=shift(now-stamp,period) if overflow>0 else None
+        if offset is not None:
+            # Two identical copies, clipped to the same strip on both renderers.
+            for copy,part in enumerate((item,text(x,y,summary,11))):
+                marquees[part]=(stamp,left,px(y),period,right,copy)
+                position_ticker(part,offset)
             box(0,y-10,gap,y+10,bg)
             box(gap,y-10,x,y+10,panel)
             box(w-gap-4,y-10,w-gap,y+10,panel)
