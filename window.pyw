@@ -128,7 +128,7 @@ def open_session(n,sid):
         app.after(4100,draw)
     else:
         failed_open.pop(n,None)
-        monitor.markers.get(n,{}).pop(sid,None)
+        monitor.opened(n,sid)
     draw()
 
 def shift(age,distance):

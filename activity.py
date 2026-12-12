@@ -124,19 +124,23 @@ def codex():
                      'requestApproval','commandExecution','mcpToolCall','fileChange')
                     ORDER BY rollout_ordinal DESC LIMIT 1""",(sid,tid)).fetchone()
                 marker=Path(__file__).with_name('signals')/(hashlib.sha256(tid.encode()).hexdigest()+'.pending')
+                j=json.loads(request[2]) if request and request[1]!='userMessage' else {}
+                resolved=(status=='inProgress' and request and request[1]!='agentMessage' and
+                          j.get('status') in ('completed','approved','denied','rejected','answered',
+                                              'declined','cancelled','canceled','failed','interrupted'))
                 if marker.is_file():
                     issued=marker.stat().st_mtime
-                    if time.time()-issued<86400 and (not request or request[3]/1000<=issued):
+                    settled=resolved and request[1] in ('approvalRequest','requestApproval','requestUserInput','userInputRequest')
+                    if not settled and time.time()-issued<86400 and (not request or request[3]/1000<=issued):
                         states[sid]=Event(str(issued),'wait',issued,'승인 요청',viewed=viewed)
                         continue
                 if not request:continue
-                ident,kind,raw,ms=request
-                j=json.loads(raw) if kind!='userMessage' else {}
+                ident,kind,_,ms=request
                 waiting=(status!='inProgress' or j.get('questions') or (kind=='agentMessage' and
                     j.get('delivery')=='async' and asks(j.get('text') or '')) or
                     j.get('status') in ('waitingOnApproval','waitingOnUserInput','pendingApproval','awaitingApproval')
                     or kind in ('requestUserInput','approvalRequest','userInputRequest','requestApproval'))
-                if waiting:
+                if waiting and not resolved:
                     body=(j.get('questions') or [{}])[0].get('title') or j.get('text') or '확인 요청'
                     states[sid]=Event(ident,'wait',ms/1000,brief(body),viewed=viewed)
             if status!='completed' and (start or 0)>latest[0]:
@@ -261,7 +265,8 @@ def claude():
         if not preview and uid and stamp>time.time()-86400 and status=='idle':
             raw=assistant_excerpt(j)
             preview=brief(raw)
-        if status in ('waiting','blocked','needs_input','waiting_for_input','permission','awaiting_input') or j.get('interruptedAwaitingPerson'):
+        if status in ('waiting','blocked','needs_input','waiting_for_input','permission','awaiting_input') or (
+                j.get('interruptedAwaitingPerson') and status not in ('busy','running','working','cancelled','canceled')):
             ts=(session.get('statusUpdatedAt') or j.get('lastActivityAt') or 0)/1000
             states[sid]=Event(str(ts),'wait',ts,'입력 또는 승인 요청',viewed=0<ts<=focused)
         elif (status not in ('busy','running','working') and (current or raw) and stamp and
@@ -290,6 +295,11 @@ class Monitor:
             return e.ts,e.preview or ('확인 요청' if e.kind=='wait' else '작업 완료'),sid
         return self.latest.get(name,(0,'',None))
 
+    def opened(self,name,sid):
+        # Opening a session acknowledges completion, never a pending decision.
+        marks=self.markers.get(name,{})
+        if marks.get(sid)=='done':marks.pop(sid)
+
     def update(self,name,states,latest):
         old=self.previous.get(name)
         marks=self.markers.setdefault(name,{})
@@ -299,7 +309,7 @@ class Monitor:
         for sid,e in states.items():
             prior=(old or {}).get(sid)
             # A direct visit updates only the receipt, not the message key.
-            if e.viewed:
+            if e.kind=='done' and e.viewed:
                 marks.pop(sid,None)
                 continue
             if prior and prior.key==e.key and prior.kind==e.kind:
