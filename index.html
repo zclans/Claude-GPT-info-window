@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>세션 관리</title>
+<style>
+:root{color-scheme:dark;--muted:#acb9ca;--line:#303c4c;--gap:clamp(6px,1.8vmin,16px)}
+*{box-sizing:border-box}
+body{background:#10151d;color:#f0f5fb;margin:auto;max-width:850px;padding:var(--gap);font:clamp(12px,2.5vmin,15px)/1.4 "Malgun Gothic",sans-serif;font-variant-numeric:tabular-nums;display:flex;flex-direction:column;gap:var(--gap);height:100dvh}
+header,.row,summary,footer{display:flex;align-items:center;justify-content:space-between;gap:4px}
+h1,h2{margin:0;font-size:1.32em;letter-spacing:-.04em}
+#live,button[aria-pressed=true]{color:#86e4c4}
+#live,small,footer,.log{font-size:max(11px,.88em)}
+small,footer,time,.log{color:var(--muted)}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
+article,details{border:1px solid var(--line);background:#19212c;border-radius:12px}
+article{padding:clamp(8px,2.4vmin,22px);display:grid;gap:var(--gap);align-content:start;overflow-wrap:anywhere}
+article:first-child,.Claude{--accent:#ffaf80}
+article:last-child,.Codex{--accent:#7fcaff}
+h2,b,.service{color:var(--accent)}
+button{cursor:pointer;background:#354050;color:#e1e8f0;border:0;border-radius:20px;padding:5px 10px;font:inherit;font-size:max(11px,.85em);white-space:nowrap}
+button[aria-pressed=true]{background:#183e39}
+button:hover{filter:brightness(1.22)}
+.status{font-size:.96em}
+b{font-size:1.2em}
+progress{display:block;margin-top:3px;border:0;width:100%;height:6px;border-radius:6px;overflow:hidden;background:#354254}
+progress::-webkit-progress-bar{background:#354254}
+progress::-webkit-progress-value{background:var(--accent)}
+progress::-moz-progress-bar{background:var(--accent)}
+.reset{border-top:1px solid var(--line);padding-top:var(--gap)}
+strong{font-size:1.22em}
+small{display:block}
+footer{flex-wrap:wrap;justify-content:center;column-gap:1em;row-gap:0}
+details{min-height:32px;overflow:auto;scrollbar-width:thin}
+summary{cursor:pointer;position:sticky;top:0;background:#19212c;padding:7px 12px;font-weight:bold;min-height:30px}
+summary::after{content:'＋';color:var(--muted)}
+details[open] summary::after{content:'−'}
+.log{margin:0 12px;display:grid;grid-template-columns:auto 4em 1fr;gap:8px;border-top:1px solid var(--line);padding:6px 0;overflow-wrap:anywhere}
+.short{display:none}
+@media(max-width:550px),(max-height:440px){
+ :root{--gap:6px}
+ article{padding:8px}
+ .full{display:none}
+ .short{display:inline}
+ button{padding:4px 7px}
+ .log{margin:0 7px;gap:4px}
+}
+@media(max-width:440px){
+ .reset .row{display:block}
+ .reset strong{font-size:1.12em}
+ .checked{font-size:11px}
+}
+@media(max-height:360px){
+ :root{--gap:4px}
+ article{padding:5px 7px;gap:3px}
+ h1,h2{font-size:1.15em}
+ progress{height:4px;margin-top:1px}
+ .reset{padding-top:3px}
+ summary{padding:4px 8px;min-height:24px}
+ details{min-height:26px}
+}
+@media(max-width:310px){.row,header{flex-wrap:wrap}.log{grid-template-columns:1fr}.reset strong{font-size:1em}}
+</style>
+<header><h1>구독 세션 관리</h1><span id="live" role="status">연결 중</span></header>
+<section></section>
+<footer><span>매일 11:00–23:00 KST · 초기화 3분 후</span><span>절전 해제 안 함 · 기록 30일 · 알림 없음</span></footer>
+<details open><summary>최근 기록</summary><div id="logs"></div></details>
+<script>
+const $=s=>document.querySelector(s);
+const services=['Claude','Codex'];
+const fmt=t=>t?new Date(t*1000+32400000).toISOString().slice(5,19).replace('T',' '):'—';
+const meter=label=>'<div><div class="row"><span>'+label+' 잔여</span><b>—</b></div><progress aria-label="'+label+' 잔여량" max="100" value="0"></progress></div>';
+const cards=services.map((name,i)=>{
+ const card=document.createElement('article');
+ card.innerHTML='<div><div class="row"><h2>'+name+'</h2><button disabled>연결 중</button></div><small>'+(i?'GPT-6 Luna':'Haiku')+' · low</small></div><div class="status"></div>'+meter('5시간')+meter('주간')+'<div class="reset"><div class="row"><span>초기화<span class="full"> (KST)</span></span><strong>—</strong></div><small class="checked"></small></div>';
+ $('section').append(card);
+ const btn=card.querySelector('button');
+ btn.onclick=async()=>{
+   btn.disabled=true;
+   try{
+     const r=await fetch('/'+name,{method:'POST',headers:{'X-Local':'1'}});
+     if(!r.ok)throw Error();
+     await refresh();
+   }catch{$('#live').textContent='변경 실패';}
+   finally{btn.disabled=false;}
+ };
+ return card;
+});
+let previous='',seq=0;
+async function refresh(){
+ const id=++seq;
+ try{
+ const data=await(await fetch('/state',{cache:'no-store'})).json();
+ if(id!==seq)return;
+ cards.forEach((card,i)=>{
+   const d=data[services[i]],btn=card.querySelector('button');
+   if(!btn.hasAttribute('aria-pressed'))btn.disabled=false;
+   btn.setAttribute('aria-pressed',String(d.on));
+   btn.title=services[i]+' 자동 시작 '+(d.on?'끄기':'켜기');
+   btn.setAttribute('aria-label',services[i]+' 자동 시작');
+   btn.textContent=d.on?'자동 ON':'자동 OFF';
+   card.querySelector('.status').textContent=d.on?d.msg||'조회 중':'일시정지';
+   card.querySelectorAll('progress').forEach((bar,j)=>{
+     const used=j?d.weekly:d.used;
+     bar.value=used==null?0:100-used;
+     card.querySelectorAll('b')[j].textContent=used==null?'—':Math.round(bar.value)+'%';
+   });
+   card.querySelector('strong').textContent=fmt(d.reset);
+   card.querySelector('.checked').textContent='조회 '+fmt(d.checked);
+ });
+ const rows=data.logs.slice(0,12),key=JSON.stringify(rows);
+ if(previous!==key){
+   $('#logs').replaceChildren(...rows.map(([t,n,m])=>{
+     const row=document.createElement('div');row.className='log '+n;
+     row.innerHTML='<time></time><span class="service"></span><span></span>';
+     [fmt(t),n,m].forEach((v,i)=>row.children[i].textContent=v);
+     return row;
+   }));
+   previous=key;
+ }
+ const h=(new Date().getUTCHours()+9)%24;
+ $('#live').textContent=h>=11&&h<23?'● 운영 시간 내':'○ 운영 시간 외';
+ }catch{$('#live').textContent='연결 끊김';}
+}
+refresh();setInterval(refresh,5000);
+</script>
+</html>

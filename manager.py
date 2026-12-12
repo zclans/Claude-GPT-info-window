@@ -1,0 +1,123 @@
+from limits import *
+from claude_usage import cli,auth,isolated_usage
+import time,threading,http.server,datetime as dt
+PORT=18751
+USAGE_INTERVAL=5*60
+names=['Claude','Codex']
+lock=threading.RLock()
+path=root/'state.json'
+state=json.loads(path.read_text(encoding='utf8')) if path.exists() else {**{n:{'on':True} for n in names},'logs':[]}
+events={n:threading.Event() for n in names}
+def now():return int(time.time())
+def local(t):return dt.datetime.fromtimestamp(t,dt.timezone(dt.timedelta(hours=9)))
+def allowed(t):return 11<=local(t).hour<23
+def save():
+    with lock:
+        tmp=path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(state,ensure_ascii=False),encoding='utf8')
+        tmp.replace(path)
+def report(n,msg,**fields):
+    with lock:
+        d=state[n]
+        if d.get('msg')!=msg:
+            state['logs']=[[now(),n,msg]]+[r for r in state['logs'] if r[0]>now()-2592000][:499]
+        d.update(msg=msg,**fields)
+        save()
+def check(n):
+    if n=='Claude':
+        method,plan,ok=auth()
+        if not ok or method!='claude.ai' or plan!='pro':raise PermissionError()
+        return isolated_usage()
+    v=query()['codex']
+    a,b=v['primary'],v['secondary']
+    if a['windowDurationMins']!=300 or b['windowDurationMins']!=10080:raise ValueError()
+    return a['usedPercent'],a.get('resetsAt'),b['usedPercent'],b.get('resetsAt')
+def send(n):
+    if n=='Claude':
+        result=run([cli,'-p','Reply only OK','--model','haiku','--effort','low','--tools','','--no-session-persistence','--strict-mcp-config','--setting-sources','local','--no-chrome','--system-prompt','Reply only OK.','--output-format','json'],90)
+        return result.returncode==0 and json.loads(result.stdout)['result'].strip()=='OK'
+    result=run([codex(),'exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-m','gpt-6-luna','-c','model_reasoning_effort="low"','Reply only OK. Do not use tools.'],90)
+    return result.returncode==0 and result.stdout.strip()=='OK'
+def decide(d,t,used,reset,weekly):
+    if weekly>=100:return '주간 한도 소진',USAGE_INTERVAL
+    if reset and reset>t:
+        return '사용 중 · 초기화 대기',min(USAGE_INTERVAL,reset+180-t)
+    if used!=0:return '한도 반영 대기',180
+    if d.get('hold',0)>t:return '중복 방지 대기',min(USAGE_INTERVAL,d['hold']-t)
+    due=max(reset or 0,d.get('lastReset',0))+180
+    if t<due:return '초기화 후 3분 대기',due-t
+    if not allowed(t):return '운영 시간 외',60
+    return '전송',0
+def tick(n):
+    d=state[n]
+    if not d['on']:return 60
+    if not allowed(now()) and d.get('checked'):return 60
+    used,r,w,wr=check(n)
+    t=now()
+    if not (0<=used<=100 and 0<=w<=100):raise ValueError()
+    with lock:
+        if not d['on']:return 60
+        if r:d['lastReset']=r
+        if not r and not d.get('lastReset'):d['lastReset']=t
+        msg,delay=decide(d,t,used,r,w)
+        fields=dict(used=used,reset=r,weekly=w,weeklyReset=wr,checked=t)
+        if delay:
+            report(n,msg,**fields)
+            return delay
+        if any(work.iterdir()) or any(os.getenv(k) for k in ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENAI_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN']):
+            report(n,'작업 폴더 또는 인증 환경 점검 필요',**fields)
+            return USAGE_INTERVAL
+        report(n,'전송 시도',hold=t+18000,attempt=t,**fields)
+    try:ok=send(n)
+    except Exception:ok=False
+    report(n,'OK 수신 · 한도 재확인 예정' if ok else '전송 미확인 · 중복 발송 보류',result=ok)
+    return 180 if n=='Claude' else 15
+def worker(n):
+    event=events[n]
+    while True:
+        event.clear()
+        started=now()
+        try:delay=tick(n)
+        except PermissionError:
+            report(n,'구독 로그인 확인 필요')
+            delay=180
+        except Exception as e:
+            detail=str(e) if n=='Claude' and type(e)==RuntimeError else type(e).__name__
+            report(n,'조회 실패 · 전송 보류 ('+detail+')',failed=now())
+            delay=USAGE_INTERVAL
+        until=min(now()+delay,started+USAGE_INTERVAL)
+        while now()<until and not event.wait(min(5,max(0,until-now()))):
+            if not allowed(now()) and state[n].get('checked'):
+                while not allowed(now()) and not event.wait(5):pass
+                break
+class Page(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def valid(self):return self.headers.get('Host')==f'127.0.0.1:{PORT}'
+    def reply(self,data,kind='application/json'):
+        self.send_response(200)
+        self.send_header('Content-Type',kind+'; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if not self.valid():return self.send_error(403)
+        if self.path=='/':return self.reply((root/'index.html').read_bytes(),'text/html')
+        if self.path=='/state':
+            with lock:self.reply(json.dumps(state).encode())
+        else:self.send_error(404)
+    def do_POST(self):
+        if not self.valid() or self.headers.get('Origin')!=f'http://127.0.0.1:{PORT}' or self.headers.get('X-Local')!='1':return self.send_error(403)
+        n=self.path[1:]
+        if n not in names:return self.send_error(404)
+        with lock:
+            state[n]['on']=not state[n]['on']
+            report(n,'조회 대기' if state[n]['on'] else '일시정지')
+            events[n].set()
+        self.reply(b'{}')
+if __name__=='__main__':
+    work.mkdir(exist_ok=True)
+    server=http.server.ThreadingHTTPServer(('127.0.0.1',PORT),Page)
+    for n in names:threading.Thread(target=worker,args=(n,),daemon=True).start()
+    server.serve_forever()
