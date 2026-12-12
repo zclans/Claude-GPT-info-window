@@ -1,6 +1,8 @@
 from limits import *
 from claude_usage import cli,auth,isolated_usage
 import time,threading,http.server,datetime as dt
+import sqlite3,logging
+from contextlib import closing
 PORT=18751
 USAGE_INTERVAL=5*60
 names=['Claude','Codex']+(['Codex2'] if dual else [])
@@ -13,6 +15,36 @@ events={n:threading.Event() for n in names}
 def now():return int(time.time())
 def local(t):return dt.datetime.fromtimestamp(t,dt.timezone(dt.timedelta(hours=9)))
 def allowed(t):return 11<=local(t).hour<23
+HISTORY_SECONDS=90*86400
+history_path=root/'usage_history.sqlite'
+
+def record_usage(samples):
+    # Never store prompts, account identifiers or raw API responses here.
+    cutoff=now()-HISTORY_SECONDS
+    try:
+        with closing(sqlite3.connect(history_path,timeout=1)) as db,db:
+            db.execute('''CREATE TABLE IF NOT EXISTS usage_history (
+                checked_at INTEGER NOT NULL, service TEXT NOT NULL,
+                used_percent REAL NOT NULL, weekly_used_percent REAL NOT NULL,
+                reset_at INTEGER, weekly_reset_at INTEGER,
+                PRIMARY KEY(checked_at,service)) WITHOUT ROWID''')
+            db.execute('DELETE FROM usage_history WHERE checked_at<=?',(cutoff,))
+            for name,d in samples:
+                checked=d.get('checked') or 0
+                if checked<=cutoff or d.get('used') is None or d.get('weekly') is None:continue
+                db.execute('INSERT OR IGNORE INTO usage_history VALUES (?,?,?,?,?,?)',
+                           (checked,name,d['used'],d['weekly'],d.get('reset'),d.get('weeklyReset')))
+    except sqlite3.Error:
+        # A locked history file must not block future quota checks or sends.
+        logging.exception('Usage history write failed')
+
+def maintain_history():
+    # Also prune while all accounts are paused or offline. Retrying the latest
+    # successful samples is idempotent, including across service restarts.
+    with lock:
+        samples=[(n,dict(state[n])) for n in names]
+    record_usage(samples)
+
 def save():
     with lock:
         tmp=path.with_suffix('.tmp')
@@ -25,6 +57,10 @@ def report(n,msg,**fields):
             state['logs']=[[now(),n,msg]]+[r for r in state['logs'] if r[0]>now()-2592000][:499]
         d.update(msg=msg,**fields)
         save()
+        if 'checked' in fields and history_enabled:
+            record_usage([(n,fields)])
+
+history_enabled=False
 def check(n):
     if n=='Claude':
         method,plan,ok=auth()
@@ -99,7 +135,9 @@ def tick(n):
         if delay:
             report(n,msg,**fields)
             return delay
-        if not allowed(now()):return USAGE_INTERVAL
+        if not allowed(now()):
+            report(n,'자동 전송 시간 외',**fields)
+            return USAGE_INTERVAL
         if any(work.iterdir()) or any(os.getenv(k) for k in ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENAI_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN']):
             report(n,'작업 폴더 또는 인증 환경 점검 필요',**fields)
             return USAGE_INTERVAL
@@ -187,5 +225,12 @@ class Page(http.server.BaseHTTPRequestHandler):
 if __name__=='__main__':
     work.mkdir(exist_ok=True)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',PORT),Page)
+    history_enabled=True
+    maintain_history()
+    def prune_loop():
+        while True:
+            time.sleep(USAGE_INTERVAL)
+            maintain_history()
+    threading.Thread(target=prune_loop,daemon=True).start()
     for n in names:threading.Thread(target=worker,args=(n,),daemon=True).start()
     server.serve_forever()
