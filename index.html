@@ -105,7 +105,7 @@ async function refresh(){
      bar.value=used==null?0:100-used;
      card.querySelectorAll('b')[j].textContent=used==null?'—':Math.round(bar.value)+'%';
    });
-   card.querySelector('strong').textContent=fmt(d.reset);
+   card.querySelector('strong').textContent=d.idle?'5:00 / —':fmt(d.reset);
    card.querySelector('.checked').textContent='조회 '+fmt(d.checked);
  });
  const rows=data.logs.slice(0,12),key=JSON.stringify(rows);

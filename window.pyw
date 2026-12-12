@@ -29,7 +29,8 @@ kst = timezone(timedelta(hours=9))
 def fmt(t):
     return datetime.fromtimestamp(t,kst).strftime('%H:%M') if t else '—'
 
-def reset_pair(t,now):
+def reset_pair(t,now,idle=False):
+    if idle:return '5:00 / —'
     if not t:return '— / —'
     hours,minutes=divmod(max(0,math.ceil((t-now)/60)),60)
     return f'{hours}:{minutes:02d} / {fmt(t)}'
@@ -333,7 +334,7 @@ def columns():
     return {**colors,'Codex2':'#309887' if light else '#61cdba'}
 
 def usage_display(now):
-    return tuple((reset_pair(d.get('reset'),now),weekly_label(d.get('weeklyReset'),now),
+    return tuple((reset_pair(d.get('reset'),now,d.get('idle')),weekly_label(d.get('weeklyReset'),now),
                   d.get('used'),d.get('weekly'),d.get('msg'),d.get('on'))
                  for d in (data.get(n,{}) for n in columns()))
 

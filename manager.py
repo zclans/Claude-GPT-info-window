@@ -52,6 +52,40 @@ def decide(d,t,used,reset,weekly):
         # Only sending is time-limited. Keep reading quotas on the normal cadence.
         return '자동 전송 시간 외',USAGE_INTERVAL
     return '전송',0
+WINDOW_SECONDS=5*3600
+VERIFY_SECONDS=10
+
+def quota_timing(n,d,t,used,raw,weekly):
+    # An unused Codex window may return "now + 5h" on every read. Never
+    # persist that projection as a real deadline. A fixed zero-use reset
+    # becomes distinguishable on the next poll even with rounded percentages.
+    codex_account=n!='Claude'
+    projected=codex_account and used==0 and raw and abs(raw-t-WINDOW_SECONDS)<=5
+    reset=None if projected else raw
+    previous=d.get('lastReset') or 0
+    if reset:
+        previous=reset
+    elif not previous or (codex_account and previous>t):
+        # Includes migration from a previously cached projected reset.
+        previous=t
+    d['lastReset']=previous
+    msg,delay=decide(d,t,used,reset,weekly)
+    if projected:
+        # Require a fresh pair of advancing samples before a paid request.
+        prior=d.get('candidateReset')
+        elapsed=t-(d.get('checked') or 0)
+        verified=(prior and 6<=elapsed<=30 and abs(raw-prior-elapsed)<=2)
+        if not verified and not delay:
+            msg,delay='세션 시작 여부 재확인',VERIFY_SECONDS
+        elif not prior and delay:
+            delay=min(delay,VERIFY_SECONDS)
+    elif codex_account and reset and reset>t and weekly<100:
+        # Take the first sample just before the three-minute deadline.
+        delay=min(delay,reset+180-VERIFY_SECONDS-t)
+    return msg,delay,dict(used=used,reset=reset,weekly=weekly,
+                          checked=t,candidateReset=raw if projected else None,
+                          idle=used==0 and not reset)
+
 def tick(n):
     d=state[n]
     if not d['on']:return 60
@@ -60,13 +94,12 @@ def tick(n):
     if not (0<=used<=100 and 0<=w<=100):raise ValueError()
     with lock:
         if not d['on']:return 60
-        if r:d['lastReset']=r
-        if not r and not d.get('lastReset'):d['lastReset']=t
-        msg,delay=decide(d,t,used,r,w)
-        fields=dict(used=used,reset=r,weekly=w,weeklyReset=wr,checked=t)
+        msg,delay,fields=quota_timing(n,d,t,used,r,w)
+        fields['weeklyReset']=wr
         if delay:
             report(n,msg,**fields)
             return delay
+        if not allowed(now()):return USAGE_INTERVAL
         if any(work.iterdir()) or any(os.getenv(k) for k in ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENAI_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN']):
             report(n,'작업 폴더 또는 인증 환경 점검 필요',**fields)
             return USAGE_INTERVAL
