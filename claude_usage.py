@@ -102,9 +102,10 @@ def parse(s):
     end=cur+(end-cur)%timedelta(days=1)
     if end-cur>timedelta(hours=5,minutes=2):raise ValueError('stale')
     return v,int(end.timestamp()),w,wr
-def isolated_usage():
+def isolated_usage(paused):
     exe=Path(sys.executable).with_name('python.exe')
     for attempt in range(2):
+        if paused():return None
         try:
             result=run([exe,Path(__file__).resolve()],40,lookup=True)
             if result.returncode==0:return json.loads(result.stdout)

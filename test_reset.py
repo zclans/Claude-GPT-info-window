@@ -21,6 +21,20 @@ class ResetTests(unittest.TestCase):
         with patch.object(m,'now',return_value=t),patch.object(m,'check',return_value=(used,reset,weekly,None)):
             return m.tick(n)
 
+    def test_usage_hours_kst(self):
+        opening=self.start-3600
+        for name in ('Claude','Codex','Codex2'):
+            self.db[name]={'on':True}
+            for offset in (-21601,-21600,-1,0,43200):
+                with self.subTest(name=name,offset=offset), patch.object(m,'now',return_value=opening+offset), patch.object(m,'check',return_value=(1,opening+86400,10,None)) as check:
+                    delay=m.tick(name)
+                    if -21600<=offset<0:
+                        check.assert_not_called()
+                        self.assertEqual(delay,-offset)
+                    else:
+                        check.assert_called_once_with(name)
+        self.send.assert_not_called()
+
     def test_two_accounts(self):
         for n in ('Codex','Codex2'):
             self.assertEqual(self.sample(n,-60,50,self.start),230)

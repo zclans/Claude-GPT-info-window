@@ -15,6 +15,14 @@ events={n:threading.Event() for n in names}
 def now():return int(time.time())
 def local(t):return dt.datetime.fromtimestamp(t,dt.timezone(dt.timedelta(hours=9)))
 def allowed(t):return 11<=local(t).hour<23
+
+def usage_pause(t):
+    current=local(t)
+    if 5<=current.hour<11:
+        opening=current.replace(hour=11,minute=0,second=0,microsecond=0)
+        return int(opening.timestamp())-t
+    return 0
+
 HISTORY_SECONDS=90*86400
 history_path=root/'usage_history.sqlite'
 
@@ -65,7 +73,7 @@ def check(n):
     if n=='Claude':
         method,plan,ok=auth()
         if not ok or method!='claude.ai' or plan!='pro':raise PermissionError()
-        return isolated_usage()
+        return isolated_usage(lambda: usage_pause(now()))
     v=query(n)['codex']
     a,b=v['primary'],v['secondary']
     if a['windowDurationMins']!=300 or b['windowDurationMins']!=10080:raise ValueError()
@@ -85,7 +93,6 @@ def decide(d,t,used,reset,weekly):
     due=max(reset or 0,d.get('lastReset',0))+180
     if t<due:return '초기화 후 3분 대기',due-t
     if not allowed(t):
-        # Only sending is time-limited. Keep reading quotas on the normal cadence.
         return '자동 전송 시간 외',USAGE_INTERVAL
     return '전송',0
 WINDOW_SECONDS=5*3600
@@ -125,7 +132,15 @@ def quota_timing(n,d,t,used,raw,weekly):
 def tick(n):
     d=state[n]
     if not d['on']:return 60
-    used,r,w,wr=check(n)
+    pause=usage_pause(now())
+    if pause:
+        report(n,'사용량 조회 중지 · 11시 재개')
+        return pause
+    sample=check(n)
+    if sample is None:
+        report(n,'사용량 조회 중지 · 11시 재개')
+        return usage_pause(now())
+    used,r,w,wr=sample
     t=now()
     if not (0<=used<=100 and 0<=w<=100):raise ValueError()
     with lock:
@@ -190,6 +205,10 @@ def worker(n):
             delay=USAGE_INTERVAL
         finished=now()
         # Extra checks (reset, retry, post-send) do not shift the regular slots.
+        pause=usage_pause(finished)
+        if pause:
+            until=finished+pause+QUERY_GAP*names.index(n)
+            continue
         until=min(finished+delay,slot(n,finished+1))
         # Don't postpone the first eligible send past the opening of the window.
         if local(finished).hour<11:
