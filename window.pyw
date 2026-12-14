@@ -53,7 +53,7 @@ scale=monitor_scale()
 def px(n): return round(n*scale)
 def font(size,bold=False): return ('Malgun Gothic',-px(size),'bold' if bold else 'normal')
 dual=prefs.with_name('dual-codex.enabled').is_file()
-MIN_W,MIN_H=(366 if dual else 244),148
+MIN_W,MIN_H=(366 if dual else 244),114
 app.minsize(px(MIN_W),px(MIN_H))
 if not cfg.get('compact'):
     cfg.update(compact=True,h=max(188,cfg.get('h',264)-30))
@@ -65,6 +65,8 @@ if not cfg.get('full_bars'):
     cfg.update(full_bars=True,h=MIN_H if cfg['h']==172 else cfg['h'])
 if dual!=cfg.get('dual',False):
     cfg.update(dual=dual,w=max(MIN_W,round(cfg['w']*(1.5 if dual else 2/3))))
+if not cfg.get('tight_spacing'):
+    cfg.update(tight_spacing=True,h=max(MIN_H,cfg['h']-34))
 logical=[cfg['w'],cfg['h']]
 app.geometry('%dx%d'%tuple(map(px,logical)))
 icon = tk.PhotoImage(width=32,height=32)
@@ -360,20 +362,20 @@ def draw(event=None):
     gap=4 if narrow else 7
     width=(w-gap*(len(cols)+1))/len(cols)
     extra=min(1,max(0,(h-MIN_H)/80))
-    bottom=87+extra*26
+    bottom=64+extra*26
     now=time.time()
     last_display=usage_display(now)
     for i,(n,color) in enumerate(cols.items()):
         d=data.get(n,{})
         x=gap+i*(width+gap)
         grid_targets[n]=(px(x-gap/2),px(x+width+gap/2))
-        box(x,7,x+width,bottom,panel)
+        box(x,4,x+width,bottom,panel)
         pad=6 if narrow else 9
         l,r=x+pad,x+width-pad
         timing,weekly=last_display[i][:2]
         for j,(label,key) in enumerate([(timing,'used'),(weekly,'weekly')]):
             val=d.get(key)
-            y=23+extra*6+j*(35+extra*12)
+            y=14+extra*6+j*(28+extra*12)
             label_id=text(l,y,label,11 if narrow else 12)
             ink=fg
             pct=text(r,y,'—' if val is None else f'{100-val:.0f}%',12 if narrow else 13,ink,True,True)
@@ -418,15 +420,15 @@ def draw(event=None):
             bars[ident]=(image,px(r)-px(l),px(5),color)
     if bar_job is not None:app.after_cancel(bar_job)
     paint_bars()
-    box(gap,bottom+7,w-gap,h-5,panel)
+    box(gap,bottom+3,w-gap,h-3,panel)
     divider='#d3dae4' if light else '#505560'
     for i in range(1,len(cols)):
         mid=px(gap/2+i*(width+gap))
-        canvas.create_line(mid,px(15),mid,px(bottom-6),fill=divider,width=1)
-    canvas.create_line(px(gap+6),px(bottom+3),px(w-gap-6),px(bottom+3),fill=divider,width=1)
-    summary_top=px(bottom+7)
+        canvas.create_line(mid,px(7),mid,px(bottom-4),fill=divider,width=1)
+    canvas.create_line(px(gap+6),px(bottom+2),px(w-gap-6),px(bottom+2),fill=divider,width=1)
+    summary_top=px(bottom+3)
     for i,(n,color) in enumerate(colors.items()):
-        y=bottom+19+i*21
+        y=bottom+14+i*21
         stamp,summary,sid=monitor.row(n)
         if n in monitor.errors:summary,sid='상태 조회 불가',None
         if failed_open.get(n,0)>now:summary='세션을 열 수 없습니다'
